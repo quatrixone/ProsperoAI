@@ -150,3 +150,51 @@ correct output, Thinking off/on, 4K/16K contexts and existing-model switching. T
 readback and raw timings in [Bonsai 2 results](BONSAI2_PS5.md). This unlocks S1
 comparison; it does not implement streamed inference or establish upload/memory
 measurements. Preserve Prism's Hadamard operations when adding bounded layers.
+
+## Upstream overtook S1-S4: engram-on-disk is already in the pinned runtime — 2026-12-06
+
+The pinned llama.cpp (`cb44fdb`, what the app links) already carries `LLM_ARCH_QWEN4EXP`,
+the engram tensors and `TENSOR_READ_LAZY`: "read rows on demand instead of loading whole
+tensor; requires mmap for now", whose stated use case is "keep PLE / engrams embd tensors
+on disk, read them on demand". `llama-model-loader.cpp` also special-cases a single-tensor
+`per_layer_token_embd.weight` side file (upstream PR 31185), which is exactly how
+`unsloth/Qwen4-35B-A3B-GGUF` ships the engram table: shard 2 of 2, one tensor,
+11.52 GB at IQ4_NL, identical in every quant.
+
+This makes bounded dense-layer streaming (S1-S3) unnecessary for Qwen4-35B-A3B. With the
+engram left on disk, the resident requirement is the weights shard alone:
+
+| Quant | Weights shard | Engram (disk) | Resident need |
+| --- | ---: | ---: | ---: |
+| UD-IQ1_S | 9.75 GB | 11.52 GB | 9.75 GB |
+| UD-IQ1_M | 10.83 GB | 11.52 GB | 10.83 GB |
+| UD-IQ2_XXS | 11.88 GB | 11.52 GB | 11.88 GB |
+
+Against `model_load_reserve` (768 MiB) under a ~12 GB direct-memory pool, UD-IQ1_S is the
+only candidate with room left for KV and graph work. Community 8 GB-VRAM reports are not
+comparable: they add 16-32 GB of separate system RAM through `--n-cpu-moe`, which unified
+console memory does not have.
+
+### S0b: file-backed mmap probe on the console
+
+`tools/stream-read-probe.c` now also answers the gate `TENSOR_READ_LAZY` depends on.
+Measured on this console over a 512 MiB extent of the installed Bonsai 2 GGUF
+(`docs/performance/2026-12-06/qwen4-engram-mmap-probe.jsonl`):
+
+- `mmap(PROT_READ, MAP_SHARED, fd)` and `MAP_PRIVATE` both succeed on a `/data` file.
+- Mapped bytes match `pread` over 8 MiB sampled across the extent; both modes give the
+  same checksum.
+- `posix_madvise` returns 0 for `POSIX_MADV_RANDOM` and `POSIX_MADV_WILLNEED`.
+- Page size is 16384, so a 4 KiB row faults 16 KiB: engram row size and alignment decide
+  real read amplification.
+- Sequential reads: 1.338 GB/s with four workers, 1.030 GB/s serial.
+
+Qualifications. This ran as a **payload**, not inside the title sandbox; in-title mapping
+is unproven and is the next gate. The row figure is warm — the read stage touched the same
+extent first — so it does not bound cold engram lookup cost. The app adapter still sets
+`LLAMA_LOAD_MODE_NONE` (`inference/adapters/llama/vulkan.cpp`) and
+`tooling/native/llama_ps5_compat.c` stubs `posix_madvise` to `ENOSYS`; both exist because
+mmap was deliberately off, and both must change before lazy reads can be tried.
+`resident_model_fits` admits on total file size, which would count the engram shard and
+refuse the load, and the preset downloader has no split-GGUF support. No Qwen4 preset,
+model download or inference result is claimed here.
