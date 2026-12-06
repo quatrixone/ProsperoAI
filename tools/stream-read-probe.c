@@ -9,12 +9,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 #define CHUNK (4U * 1024U * 1024U)
 #define WORKERS 4
+// Engram lazy reads need a file-backed mapping, one row at a time.
+#define VERIFY_WINDOW (1U * 1024U * 1024U)
+#define VERIFY_SAMPLES 8U
+#define ROW_BYTES 4096U
+#define ROW_SAMPLES 256U
 
 struct job {
     int fd;
@@ -95,6 +101,92 @@ static int measure(int fd, uint64_t offset, uint64_t bytes, unsigned workers,
     return *elapsed > 0 ? 0 : EIO;
 }
 
+static uint64_t lcg(uint64_t *state)
+{
+    *state = *state * 6364136223846793005ULL + 1442695040888963407ULL;
+    return *state >> 11;
+}
+
+// Does a file-backed mapping work here, does it agree with pread, and what does a
+// random row cost? llama.cpp's TENSOR_READ_LAZY needs all three to keep the engram
+// table on disk. Reports both MAP_SHARED (what llama_mmap asks for) and MAP_PRIVATE.
+static void probe_mmap(int fd, uint64_t offset, uint64_t bytes, FILE *output)
+{
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) page = 4096;
+    const uint64_t base = offset - offset % (uint64_t)page;
+    const uint64_t span = bytes + (offset - base);
+    if (span > (uint64_t)SIZE_MAX) {
+        fprintf(output, "{\"stage\":\"mmap\",\"error\":\"extent exceeds address space\"}\n");
+        return;
+    }
+    unsigned char *verify = malloc(VERIFY_WINDOW);
+    if (!verify) {
+        fprintf(output, "{\"stage\":\"mmap\",\"error\":\"no verify buffer\"}\n");
+        return;
+    }
+    static const int modes[2] = {MAP_SHARED, MAP_PRIVATE};
+    static const char *const names[2] = {"shared", "private"};
+    for (unsigned mode = 0; mode < 2; ++mode) {
+        void *map = mmap(NULL, (size_t)span, PROT_READ, modes[mode], fd, (off_t)base);
+        if (map == MAP_FAILED) {
+            fprintf(output, "{\"stage\":\"mmap\",\"mode\":\"%s\",\"mapped\":false,\"errno\":%d}\n",
+                    names[mode], errno);
+            fflush(output);
+            continue;
+        }
+        const unsigned char *view = (const unsigned char *)map + (offset - base);
+        const uint64_t window = bytes < VERIFY_WINDOW ? bytes : VERIFY_WINDOW;
+        const uint64_t stride = bytes > window ? (bytes - window) / (VERIFY_SAMPLES - 1) : 0;
+        int mismatch = 0, read_error = 0;
+        uint64_t compared = 0;
+        for (unsigned i = 0; i < VERIFY_SAMPLES && !mismatch && !read_error; ++i) {
+            const uint64_t at = stride * i;
+            size_t done = 0;
+            while (done < window) {
+                ssize_t n = pread(fd, verify + done, (size_t)(window - done),
+                                  (off_t)(offset + at + done));
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) { read_error = n == 0 ? EIO : errno; break; }
+                done += (size_t)n;
+            }
+            if (read_error) break;
+            if (memcmp(verify, view + at, (size_t)window) != 0) mismatch = 1;
+            compared += window;
+            if (!stride) break;
+        }
+        const int advice_random = posix_madvise(map, (size_t)span, POSIX_MADV_RANDOM);
+        // posix_madvise, not madvise: FreeBSD hides the latter under _POSIX_C_SOURCE,
+        // and llama.cpp's remaining bare madvise() call is itself marked for this switch.
+        const int advice_willneed = posix_madvise(map, (size_t)span, POSIX_MADV_WILLNEED);
+        uint64_t state = 0x9e3779b97f4a7c15ULL, checksum = 0;
+        const uint64_t rows = bytes / ROW_BYTES;
+        double elapsed = -1;
+        if (rows) {
+            const double start = now();
+            for (unsigned i = 0; i < ROW_SAMPLES; ++i) {
+                const unsigned char *at = view + lcg(&state) % rows * ROW_BYTES;
+                for (unsigned b = 0; b < ROW_BYTES; ++b) checksum += at[b];
+            }
+            elapsed = start < 0 ? -1 : now() - start;
+        }
+        fprintf(output,
+            "{\"stage\":\"mmap\",\"mode\":\"%s\",\"mapped\":true,\"offset\":%" PRIu64
+            ",\"bytes\":%" PRIu64 ",\"page_bytes\":%ld,\"verified_bytes\":%" PRIu64
+            ",\"matches_pread\":%s,\"read_error\":%d,\"posix_madvise_random\":%d,"
+            "\"posix_madvise_willneed\":%d,\"row_bytes\":%u,\"row_samples\":%u,"
+            "\"row_seconds\":%.9f,\"row_bytes_per_second\":%.3f,\"checksum\":%" PRIu64
+            ",\"cache_state\":\"uncontrolled\"}\n",
+            names[mode], offset, bytes, page, compared,
+            (!mismatch && !read_error && compared) ? "true" : "false", read_error,
+            advice_random, advice_willneed, ROW_BYTES, ROW_SAMPLES, elapsed,
+            elapsed > 0 ? (double)ROW_SAMPLES * ROW_BYTES / elapsed : 0.0, checksum);
+        fflush(output);
+        munmap(map, (size_t)span);
+    }
+    free(verify);
+}
+
 static int number(const char *text, uint64_t *value)
 {
     char *end;
@@ -165,6 +257,7 @@ int main(int argc, char **argv)
             if (result) break;
         }
     }
+    if (!result) probe_mmap(fd, offset, bytes, output);
     free(buffer);
     close(fd);
     if (output != stdout) fclose(output);

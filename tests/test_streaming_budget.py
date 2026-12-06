@@ -93,10 +93,22 @@ class StreamingBudgetTests(unittest.TestCase):
                 file.write(bytes(range(37)))
             records = [json.loads(line) for line in subprocess.check_output(
                 [str(binary), str(path), '11', str(size - 11)], text=True).splitlines()]
-            self.assertEqual(len(records), 6)
-            self.assertEqual({r['workers'] for r in records}, {1, 4})
-            self.assertEqual(len({r['sample'] for r in records}), 1)
-            self.assertTrue(all(r['staging_bytes'] == 16 * 1024 * 1024 for r in records))
+            reads = [r for r in records if 'stage' not in r]
+            self.assertEqual(len(reads), 6)
+            self.assertEqual({r['workers'] for r in reads}, {1, 4})
+            self.assertEqual(len({r['sample'] for r in reads}), 1)
+            self.assertTrue(all(r['staging_bytes'] == 16 * 1024 * 1024 for r in reads))
+            # The engram gate: a file-backed mapping that agrees with pread. A host
+            # always maps; the PS5 answer comes from the console run, not from here.
+            maps = [r for r in records if r.get('stage') == 'mmap']
+            self.assertEqual({r['mode'] for r in maps}, {'shared', 'private'})
+            for record in maps:
+                self.assertTrue(record['mapped'])
+                self.assertTrue(record['matches_pread'])
+                self.assertEqual(record["read_error"], 0)
+                self.assertEqual(record["posix_madvise_random"], 0)
+                self.assertGreater(record['verified_bytes'], 0)
+            self.assertEqual(len({r['checksum'] for r in maps}), 1)
             for offset, length in [('0', str(size + 1)), ('-1', '1'), ('0', '0')]:
                 self.assertNotEqual(subprocess.run([str(binary), str(path), offset, length],
                                     capture_output=True).returncode, 0)
